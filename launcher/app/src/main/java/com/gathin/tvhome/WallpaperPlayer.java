@@ -16,9 +16,6 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.TextView;
 
-import androidx.annotation.NonNull;
-import androidx.recyclerview.widget.RecyclerView;
-
 import java.io.File;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -60,10 +57,8 @@ final class WallpaperPlayer {
     private final Map<String, String> names;
     /** wallpaper_credits: the shown picture's author and licence from wallpapers/credits.txt, under its name. */
     private final Map<String, String> credits;
-    /** True while the grid is scrolled down: the cards then pass where the caption sits, so it hides. */
+    /** The grid is scrolled away from the dock, so the caption is faded out (scrolledAway). */
     private boolean captionAway;
-    /** The text the caption shows or is fading to: a scroll that cancels a change's fade puts it in place. */
-    private String captionText = "";
     /** wallpaper_moods: the collection's groups by time of day; empty rotates through all of it. */
     private final Map<String, Set<String>> moods;
     /** config.xml latitude and longitude for the sun's times, and today's {sunrise, sunset} once worked out. */
@@ -246,7 +241,11 @@ final class WallpaperPlayer {
                 ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
         params.topMargin = Math.round(137 * dp) - pad;
         params.setMarginEnd(Math.round(62 * dp) - pad);
-        root.addView(text, params);
+        // In a holder of its own, so scrolling can fade it (scrolledAway) without fighting the picture-change fade.
+        FrameLayout holder = new FrameLayout(context);
+        holder.addView(text, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(holder, params);
         return text;
     }
 
@@ -257,19 +256,32 @@ final class WallpaperPlayer {
     void captionBelow(View row) {
         if (caption == null) return;
         int gap = Math.round(8 * root.getResources().getDisplayMetrics().density);
-        int margin = ((FrameLayout.LayoutParams) caption.getLayoutParams()).topMargin;
+        View holder = (View) caption.getParent();
+        int margin = ((FrameLayout.LayoutParams) holder.getLayoutParams()).topMargin;
         row.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
             int[] at = new int[2];
             int[] origin = new int[2];
             v.getLocationInWindow(at);
             root.getLocationInWindow(origin);
             int below = Math.max(margin, at[1] - origin[1] + v.getHeight() + gap);
-            FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) caption.getLayoutParams();
+            FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) holder.getLayoutParams();
             if (params.topMargin == below) return;
             params.topMargin = below;
             // Not inside this layout pass: a request from here would be dropped until the next one.
-            caption.post(() -> caption.setLayoutParams(params));
+            holder.post(() -> holder.setLayoutParams(params));
         });
+    }
+
+    /**
+     * Home scrolled away from the dock (true) or back to it (false). The caption sits on the screen, not in the
+     * grid, so rows scrolled up under it would put the text over the tiles: it fades out while the grid is scrolled.
+     */
+    void scrolledAway(boolean away) {
+        if (caption == null || away == captionAway) return;
+        captionAway = away;
+        View holder = (View) caption.getParent();
+        holder.animate().cancel();
+        holder.animate().alpha(away ? 0f : 1f).setDuration(away ? 150 : 300).start();
     }
 
     /** The displayed picture's name and credit, faded across a change; a picture without either hides the caption. */
@@ -277,7 +289,6 @@ final class WallpaperPlayer {
         if (caption == null) return;
         String name = WallpaperCaptions.caption(names.get(displayed), credits.get(displayed));
         caption.animate().cancel();
-        captionText = name == null ? "" : name;
         if (name == null) {
             caption.setText("");
             caption.setAlpha(0f);
@@ -286,40 +297,13 @@ final class WallpaperPlayer {
         caption.setContentDescription(name);
         if (!fade || caption.getAlpha() == 0f) {
             caption.setText(name);
-            caption.setAlpha(captionAlpha());
+            caption.setAlpha(1f);
             return;
         }
         caption.animate().alpha(0f).setDuration(250).withEndAction(() -> {
             caption.setText(name);
-            caption.animate().alpha(captionAlpha()).setDuration(350).start();
+            caption.animate().alpha(1f).setDuration(350).start();
         }).start();
-    }
-
-    private float captionAlpha() {
-        return captionAway ? 0f : 1f;
-    }
-
-    /** Fades the caption out once the grid scrolls down and back in at the top, so it never lies over a card. */
-    void captionHidesOnScroll(RecyclerView grid) {
-        if (caption == null) return;
-        grid.addOnScrollListener(new RecyclerView.OnScrollListener() {
-            @Override
-            public void onScrolled(@NonNull RecyclerView rv, int dx, int dy) {
-                syncCaption(rv);
-            }
-        });
-    }
-
-    /** Shows or hides the caption for where the grid is now; also called after a jump to the top. */
-    void syncCaption(RecyclerView grid) {
-        if (caption == null) return;
-        boolean away = grid.canScrollVertically(-1);
-        if (away == captionAway) return;
-        captionAway = away;
-        if (captionText.isEmpty()) return;
-        caption.animate().cancel();   // drops a change's pending text swap, so set the text here
-        caption.setText(captionText);
-        caption.animate().alpha(captionAlpha()).setDuration(200).start();
     }
 
     /** Names plus sizes: enough to notice a different collection without hashing every image. */
@@ -357,6 +341,10 @@ final class WallpaperPlayer {
                 options.inTargetDensity = scale[1];
             }
             options.inPreferredConfig = bitmapConfig;
+            // Into sRGB once, here. A photo with an Adobe RGB or Display P3 profile otherwise keeps that colour space
+            // and the GPU converts the full-screen picture on every frame: ~90% late frames on a MiTV-MOOQ1 (Mali,
+            // Android 10) against 0% for the same picture without the profile.
+            options.inPreferredColorSpace = android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB);
             options.inMutable = dimColor != 0;
             Bitmap decoded = BitmapFactory.decodeFile(file.getPath(), options);
             if (decoded == null) return null;
